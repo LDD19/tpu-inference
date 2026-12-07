@@ -1502,13 +1502,20 @@ class DPScheduler(SchedulerInterface):
             combined_output = EngineCoreOutputs()
             outputs = []
             finished_requests = set()
+            packed_logprobs_parts = []
             for engine_output in engine_outputs:
                 outputs.extend(engine_output.outputs)
                 if engine_output.finished_requests:
                     finished_requests.update(engine_output.finished_requests)
+                if getattr(engine_output, 'packed_logprobs',
+                           None) is not None:
+                    packed_logprobs_parts.append(engine_output.packed_logprobs)
             combined_output.engine_index = engine_outputs[0].engine_index
             combined_output.outputs = outputs
             combined_output.finished_requests = finished_requests
+            if packed_logprobs_parts:
+                combined_output.packed_logprobs = (
+                    self._combine_packed_logprobs(packed_logprobs_parts))
             # Attach combined stats to only the first client output
             # (matching the base scheduler behavior)
             if not stats_attached and combined_stats is not None:
@@ -1556,6 +1563,36 @@ class DPScheduler(SchedulerInterface):
             cu_num_generated_tokens=new_cu,
         )
 
+    @staticmethod
+    def _combine_packed_logprobs(
+        parts: list[LogprobsLists],
+    ) -> LogprobsLists:
+        """Combine packed LogprobsLists from multiple DP ranks."""
+        if len(parts) == 1:
+            return parts[0]
+        all_token_ids = []
+        all_logprobs = []
+        all_ranks = []
+        combined_cu: list[int] = []
+        offset = 0
+        for lp in parts:
+            all_token_ids.append(lp.logprob_token_ids)
+            all_logprobs.append(lp.logprobs)
+            all_ranks.append(lp.sampled_token_ranks)
+            num_rows = lp.logprob_token_ids.shape[0]
+            if lp.cu_num_generated_tokens is not None:
+                combined_cu.extend(c + offset
+                                   for c in lp.cu_num_generated_tokens)
+            else:
+                combined_cu.extend(range(offset, offset + num_rows))
+            offset += num_rows
+        return LogprobsLists(
+            logprob_token_ids=np.concatenate(all_token_ids, axis=0),
+            logprobs=np.concatenate(all_logprobs, axis=0),
+            sampled_token_ranks=np.concatenate(all_ranks, axis=0),
+            cu_num_generated_tokens=combined_cu,
+        )
+
     def _split_model_output_by_rank(
             self, scheduler_output: DPSchedulerOutput,
             global_model_output: ModelRunnerOutput) -> List[ModelRunnerOutput]:
@@ -1584,6 +1621,13 @@ class DPScheduler(SchedulerInterface):
                     rid: g.prompt_logprobs_dict[rid]
                     for rid in req_ids if rid in g.prompt_logprobs_dict
                 },
+                prompt_token_id_logprobs_dict=(
+                    {
+                        rid: g.prompt_token_id_logprobs_dict[rid]
+                        for rid in req_ids
+                        if rid in g.prompt_token_id_logprobs_dict
+                    } if getattr(g, 'prompt_token_id_logprobs_dict', None)
+                    else {}),
                 pooler_output=([g.pooler_output[i] for i in global_indices]
                                if g.pooler_output else None),
                 num_nans_in_logits=({
